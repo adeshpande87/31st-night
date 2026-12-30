@@ -488,7 +488,7 @@ function render(){
       <div class="kpi"><b>${money(total)}</b><span>Total spent</span></div>
       <div class="kpi"><b>${me ? money(bal[me].owes) : n}</b><span>${me ? "Your share" : "People"}</span></div>
       <div class="kpi"><b>${real.length}</b><span>Expenses</span></div></div>`;
-    if (me && real.length){
+    if (me && ex.length){
       const b = bal[me], mine = transfers.filter(t => t.from===me || t.to===me);
       const head = b.net > 0 ? `<span class="pos">You get back ${money(b.net)}</span>`
                  : b.net < 0 ? `<span class="neg">You owe ${money(-b.net)}</span>` : `You're all square ✅`;
@@ -497,7 +497,7 @@ function render(){
               <div class="avatar">${esc(initials(nameOf(me)))}</div>
               <div class="grow"><div class="big">${head}</div>${lines?`<div class="sub">${lines}</div>`:""}</div></div></div>`;
     }
-    if (!real.length){
+    if (!ex.length){
       h += `<div class="card empty">🧾 No expenses yet.<br>Tap <b>＋</b> below to log the first one.</div>`;
     } else {
       h += `<div class="section"><span>Who owes whom</span>${transfers.length?`<button onclick="shareSummary()">Send to group ↗</button>`:""}</div><div class="card">`;
@@ -604,9 +604,15 @@ async function addPerson(ev){
   const name = $("pName").value.trim().replace(/\s+/g," ");
   if (!name) return;
   if (people().some(p => p.name.toLowerCase() === name.toLowerCase())){ $("pErr").textContent = "That name is already on the list."; return; }
-  $("pErr").textContent = "";
-  try{ await store.put("people/"+newId(), {name, ts:Date.now()}); $("pName").value = ""; buzz(); toast(name + " added"); $("pName").focus(); }
-  catch(e){ $("pErr").textContent = e.message; }
+  const raw = $("pName").value, btn = $("addPerson").querySelector("button");
+  if (btn.disabled) return;                       // a save is already in flight
+  $("pErr").textContent = ""; btn.disabled = true;
+  try{
+    await store.put("people/"+newId(), {name, ts:Date.now()});
+    if ($("pName").value === raw) $("pName").value = "";   // don't wipe a name typed meanwhile
+    buzz(); toast(name + " added"); $("pName").focus();
+  }catch(e){ $("pErr").textContent = e.message; }
+  finally{ btn.disabled = false; }
 }
 async function renamePerson(id){
   const p = state.people[id]; if (!p) return;
