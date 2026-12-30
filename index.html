@@ -140,6 +140,7 @@
   .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(96px + env(safe-area-inset-bottom));background:var(--ink);color:#fff;padding:10px 12px 10px 16px;border-radius:12px;font-size:14px;display:none;z-index:30;align-items:center;gap:14px;box-shadow:0 6px 20px rgba(0,0,0,.25);max-width:92vw}
   .toast.show{display:flex}
   .toast button{border:0;background:none;color:#5eead4;font-weight:800;font-size:14px;padding:4px 6px}
+  .smart{background:#ecfdf5;color:#065f46;font-size:13px;padding:10px 12px;border-radius:12px;margin:0 0 10px}
   .tip{background:#eef2ff;color:#3730a3;font-size:13px;padding:10px 12px;border-radius:10px;margin-top:12px}
 </style>
 </head>
@@ -430,17 +431,57 @@ function compute(){
     for (const [pid, c] of Object.entries(owedBy[e.id])) if (bal[pid]) bal[pid].owes += c;
   });
   ps.forEach(p => { const b = bal[p.id]; b.net = b.paid - b.owes + b.sent - b.recv; });
-  const cred = ps.filter(p=>bal[p.id].net>0).map(p=>({id:p.id, v:bal[p.id].net})).sort((a,b)=>b.v-a.v);
-  const debt = ps.filter(p=>bal[p.id].net<0).map(p=>({id:p.id, v:-bal[p.id].net})).sort((a,b)=>b.v-a.v);
-  const transfers = []; let i=0, j=0;
-  while (i<debt.length && j<cred.length){
+  const transfers = settlePlan(ps.map(p => ({id:p.id, v:bal[p.id].net})));
+  // For comparison: how many payments there would be if everyone paid back each payer directly.
+  const pair = {};
+  const owe = (a, b, c) => { if (a === b || !c) return; const k = a < b ? a+"|"+b : b+"|"+a; pair[k] = (pair[k]||0) + (a < b ? c : -c); };
+  ex.forEach(e => {
+    if (e.kind === "settle") owe(settleTo(e), e.payer, e.amount);
+    else for (const [pid, c] of Object.entries(owedBy[e.id])) owe(pid, e.payer, c);
+  });
+  const direct = Object.values(pair).filter(v => v !== 0).length;
+  return {ps, n, ex, bal, total, transfers, owedBy, direct};
+}
+
+/* ---------------- smart settle-up ----------------
+   Everyone's balance is netted across ALL expenses and payments first, so chains collapse:
+   if A owes B and B owes C, A simply pays C. Then we find the fewest possible payments:
+   split people into as many small groups as possible whose balances cancel out exactly
+   (each group of k people needs only k-1 payments), and settle inside each group. */
+function greedySettle(items){
+  const cred = items.filter(x => x.v > 0).map(x => ({id:x.id, v:x.v})).sort((a,b) => b.v-a.v);
+  const debt = items.filter(x => x.v < 0).map(x => ({id:x.id, v:-x.v})).sort((a,b) => b.v-a.v);
+  const out = []; let i = 0, j = 0;
+  while (i < debt.length && j < cred.length){
     const x = Math.min(debt[i].v, cred[j].v);
-    if (x>0) transfers.push({from:debt[i].id, to:cred[j].id, amount:x});
+    if (x > 0) out.push({from:debt[i].id, to:cred[j].id, amount:x});
     debt[i].v -= x; cred[j].v -= x;
     if (!debt[i].v) i++;
     if (!cred[j].v) j++;
   }
-  return {ps, n, ex, bal, total, transfers, owedBy};
+  return out;
+}
+function settlePlan(items){
+  items = items.filter(x => x.v);
+  const n = items.length;
+  if (n > 14) return greedySettle(items);          // very large groups: fast rule of thumb
+  const full = (1 << n) - 1, sum = new Array(full + 1).fill(0);
+  for (let m = 1; m <= full; m++){ const low = m & -m; sum[m] = sum[m ^ low] + items[31 - Math.clz32(low)].v; }
+  if (sum[full] !== 0) return greedySettle(items);
+  const best = new Array(full + 1).fill(-1), pick = new Array(full + 1).fill(0);
+  best[0] = 0;
+  for (let m = 1; m <= full; m++){
+    if (sum[m] !== 0) continue;
+    const low = m & -m, rest = m ^ low;
+    for (let sub = rest; ; sub = (sub - 1) & rest){
+      const g = sub | low;
+      if (sum[g] === 0 && best[m ^ g] >= 0 && best[m ^ g] + 1 > best[m]){ best[m] = best[m ^ g] + 1; pick[m] = g; }
+      if (!sub) break;
+    }
+  }
+  const out = []; let m = full;
+  while (m){ const g = pick[m]; out.push(...greedySettle(items.filter((_, i) => g & (1 << i)))); m ^= g; }
+  return out;
 }
 
 /* ---------------- render ---------------- */
@@ -468,7 +509,7 @@ function expRow(e, n, owedBy){
 }
 
 function render(){
-  const {ps, n, ex, bal, total, transfers, owedBy} = compute();
+  const {ps, n, ex, bal, total, transfers, owedBy, direct} = compute();
   const savedMe = localStorage.getItem(meKey) || "";
   me = state.people[savedMe] ? savedMe : "";   // stored id is kept: data may be loading or mid-undo
   $("meLine").innerHTML = ps.length
@@ -500,7 +541,10 @@ function render(){
     if (!ex.length){
       h += `<div class="card empty">🧾 No expenses yet.<br>Tap <b>＋</b> below to log the first one.</div>`;
     } else {
-      h += `<div class="section"><span>Who owes whom</span>${transfers.length?`<button onclick="shareSummary()">Send to group ↗</button>`:""}</div><div class="card">`;
+      h += `<div class="section"><span>Who owes whom</span>${transfers.length?`<button onclick="shareSummary()">Send to group ↗</button>`:""}</div>`;
+      if (transfers.length && direct > transfers.length)
+        h += `<div class="smart">✨ <b>Smart settle-up: ${transfers.length} payment${transfers.length>1?"s":""} instead of ${direct}.</b> Debts are combined across all expenses, so nobody pays money just to pass it on.</div>`;
+      h += `<div class="card">`;
       h += transfers.length ? transfers.map(t => {
         const key = "s"+t.from+t.to;
         return `<div class="row"><div class="grow transfer"><b>${esc(nameOf(t.from))}</b><span class="arrow">pays →</span><b>${esc(nameOf(t.to))}</b>
@@ -650,7 +694,7 @@ async function undoSettle(id){
 }
 async function shareSummary(){
   const {total, transfers, n} = compute();
-  const text = `31st Night Split 🎉\nTotal spent: ${money(total)} · ${n} people\n\nSettle up:\n` +
+  const text = `31st Night Split 🎉\nTotal spent: ${money(total)} · ${n} people\n\nSmart settle-up (fewest payments):\n` +
     (transfers.length ? transfers.map(t => `• ${nameOf(t.from)} pays ${nameOf(t.to)} ${money(t.amount)}`).join("\n") : "Everyone is square 🎉") +
     `\n\nDetails: ${location.href}`;
   try{
