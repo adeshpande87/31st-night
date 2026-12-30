@@ -435,11 +435,13 @@ function compute(){
   // For comparison: how many payments there would be if everyone paid back each payer directly.
   const pair = {};
   const owe = (a, b, c) => { if (a === b || !c) return; const k = a < b ? a+"|"+b : b+"|"+a; pair[k] = (pair[k]||0) + (a < b ? c : -c); };
-  ex.forEach(e => {
-    if (e.kind === "settle") owe(settleTo(e), e.payer, e.amount);
-    else for (const [pid, c] of Object.entries(owedBy[e.id])) owe(pid, e.payer, c);
-  });
-  const direct = Object.values(pair).filter(v => v !== 0).length;
+  // Only meaningful before any payment is recorded: smart payments don't follow the original pairs,
+  // so netting them in would keep already-settled debts in the count. 0 hides the note.
+  let direct = 0;
+  if (!ex.some(e => e.kind === "settle")){
+    ex.forEach(e => { for (const [pid, c] of Object.entries(owedBy[e.id])) owe(pid, e.payer, c); });
+    direct = Object.values(pair).filter(v => v !== 0).length;
+  }
   return {ps, n, ex, bal, total, transfers, owedBy, direct};
 }
 
